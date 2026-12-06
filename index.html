@@ -2243,7 +2243,7 @@
         </div>
 
         <div id="connStatus" class="status-banner">
-          Pronto! Crie uma sala ou digite o código de 5 letras que seu amigo enviou (2 a 8 jogadores).
+          Pronto! Crie uma sala ou digite o código de 5 letras que seu amigo enviou (2 a 12 jogadores).
         </div>
       </div>
 
@@ -2251,7 +2251,7 @@
       <div class="card" id="waitingCard">
         <div class="card-header">
           <span>Sala de Espera</span>
-          <span id="playerCountBadge" style="color:var(--blue);">0 / 8 jogadores</span>
+          <span id="playerCountBadge" style="color:var(--blue);">0 / 12 jogadores</span>
         </div>
 
         <div id="waitingEmptyHint" style="display:flex; flex-direction:column; gap:16px;">
@@ -2750,6 +2750,7 @@
         A: '#64748b', F: '#ffcca3', O: '#ff7b29', C: '#8c4a27'
       };
 
+      const MAX_PLAYERS = 12; // limite de jogadores por sala
       const AVATARS = [
         {
           id: 'detective', name: 'Detetive', color: '#ffd166',
@@ -4864,8 +4865,8 @@
             conn.send({ type: 'error', message: 'A partida nesta sala já começou! (Use o mesmo navegador/apelido se estava nela)' });
             return;
           }
-          if (hostState.players.length >= 8) {
-            conn.send({ type: 'error', message: 'A sala já está cheia (máximo 8 jogadores)!' });
+          if (hostState.players.length >= MAX_PLAYERS) {
+            conn.send({ type: 'error', message: 'A sala já está cheia (máximo 12 jogadores)!' });
             return;
           }
           clientConns[conn.peer] = conn;
@@ -5214,7 +5215,7 @@
         }
 
         if (action.type === 'add_bot' && senderId === myId && hostState.screen === 'lobby') {
-          if (hostState.players.length >= 8) return;
+          if (hostState.players.length >= MAX_PLAYERS) return;
           const botNum = hostState.players.length;
           hostState.players.push({
             id: 'bot-' + Date.now() + '-' + botNum,
@@ -6227,7 +6228,7 @@
       }
 
       function renderWaitingRoom(st) {
-        document.getElementById('playerCountBadge').textContent = `${st.players.length} / 8 jogadores`;
+        document.getElementById('playerCountBadge').textContent = `${st.players.length} / ${MAX_PLAYERS} jogadores`;
         const list = document.getElementById('roomPlayersList');
         list.innerHTML = st.players.map((p, i) => {
           const av = AVATARS[p.avatarIdx] || AVATARS[0];
