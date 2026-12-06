@@ -4222,6 +4222,9 @@
         } catch (e) {}
       }
 
+      // Última visão recebida do host: permite ao F5 voltar direto para a tela da sala
+      let lastGuestSnapshot = null;
+
       function saveGuestSession() {
         if (isHost || !roomCode) return;
         try {
@@ -4231,6 +4234,7 @@
             clientToken: myClientToken,
             myName,
             myAvatarIdx,
+            lastState: lastGuestSnapshot,
             savedAt: Date.now()
           }));
         } catch (e) {}
@@ -4782,6 +4786,7 @@
               gotState = true;
               clearTimeout(connTimeout);
               guestReconnectAttempts = 0;
+              lastGuestSnapshot = msg.payload;
               saveGuestSession();
               applyStateUpdate(msg.payload);
             } else if (msg.type === 'error') {
@@ -8368,6 +8373,15 @@
             const inpN = document.getElementById('inpPlayerName');
             if (inpN) inpN.value = saved.myName;
           }
+          // Mostra a sala já no F5 (sem passar pelo lobby) enquanto reconecta
+          roomCode = saved.roomCode;
+          lastGuestSnapshot = saved.lastState || null;
+          if (lastGuestSnapshot && lastGuestSnapshot.screen) {
+            try { applyStateUpdate(lastGuestSnapshot); } catch (e) { enterWaitingRoomUI(); }
+          } else {
+            enterWaitingRoomUI();
+          }
+          setConnStatus('Reconectando na sala ' + saved.roomCode + '...');
           joinOnlineRoom(saved.roomCode, true);
         }
       };
