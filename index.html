@@ -4606,11 +4606,31 @@
 
         if (typeof Peer === 'undefined') return;
 
+        const HOST_RETRY_MAX = 40;
+        let hostRetryTimer = null;
+        const scheduleHostRetry = (attempt) => {
+          if (!isHost || intentionalLeave || !hostState) return;
+          if (hostRetryTimer) return; // erro + close podem disparar juntos: só uma nova tentativa
+          if (attempt >= HOST_RETRY_MAX) {
+            setConnStatus(`Não consegui reabrir a sala ${roomCode} online. Recarregue a página para tentar de novo.`, 'error');
+            showToast('❌ Não foi possível reabrir a sala online.');
+            return;
+          }
+          // Após F5 o servidor PeerJS pode demorar a liberar o ID antigo: insiste com intervalo crescente
+          const delay = Math.min(1500 + attempt * 500, 5000);
+          setConnStatus(`Reabrindo a sala ${roomCode} online (tentativa ${attempt + 1})...`);
+          hostRetryTimer = setTimeout(() => {
+            hostRetryTimer = null;
+            connectHostPeer(attempt + 1);
+          }, delay);
+        };
+
         const connectHostPeer = (attempt) => {
           if (!isHost || !hostState || intentionalLeave) return;
           if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
+          let thisPeer;
           try {
-            peer = new Peer('pistazero-' + roomCode, {
+            thisPeer = new Peer('pistazero-' + roomCode, {
               debug: 0,
               secure: true,
               config: {
@@ -4621,10 +4641,13 @@
               }
             });
           } catch (e) {
+            scheduleHostRetry(attempt);
             return;
           }
+          peer = thisPeer;
 
-          peer.on('open', (id) => {
+          thisPeer.on('open', (id) => {
+            if (peer !== thisPeer) return;
             myId = id;
             if (hostState && hostState.players && hostState.players[0]) {
               hostState.players[0].id = id;
@@ -4634,7 +4657,7 @@
             broadcastState();
           });
 
-          peer.on('connection', (conn) => {
+          thisPeer.on('connection', (conn) => {
             conn.on('data', (msg) => handleHostIncoming(conn, msg));
             conn.on('close', () => {
               if (!hostState) return;
@@ -4647,11 +4670,19 @@
             });
           });
 
-          peer.on('error', (err) => {
-            // Após F5, o servidor PeerJS leva ~1-3s para liberar o ID antigo -> tenta novamente automaticamente!
-            if (err && err.type === 'unavailable-id' && attempt < 6 && isHost && !intentionalLeave) {
-              setTimeout(() => connectHostPeer(attempt + 1), 1600);
-            }
+          // Qualquer falha de rede/servidor é tentada de novo (antes só 'unavailable-id' era tratado)
+          thisPeer.on('error', () => {
+            if (peer !== thisPeer || !isHost || intentionalLeave) return;
+            scheduleHostRetry(attempt);
+          });
+          thisPeer.on('close', () => {
+            if (peer !== thisPeer || !isHost || intentionalLeave) return;
+            scheduleHostRetry(attempt);
+          });
+          // Queda do sinal (rede, suspensão do computador): religa o mesmo ID
+          thisPeer.on('disconnected', () => {
+            if (peer !== thisPeer || !isHost || intentionalLeave) return;
+            try { thisPeer.reconnect(); } catch (e) { scheduleHostRetry(attempt); }
           });
         };
 
@@ -4661,13 +4692,13 @@
       function scheduleGuestReconnect(code) {
         if (intentionalLeave || isHost || !code) return;
         if (guestReconnectTimer) clearTimeout(guestReconnectTimer);
-        if (guestReconnectAttempts >= 15) {
+        if (guestReconnectAttempts >= 30) {
           setConnStatus('Não foi possível reconectar à sala ' + code + '.', 'error');
           showToast('❌ Tempo esgotado para reconectar.');
           return;
         }
         guestReconnectAttempts++;
-        showToast(`🔄 Reconectando na sala ${code} (${guestReconnectAttempts}/15)...`);
+        showToast(`🔄 Reconectando na sala ${code} (${guestReconnectAttempts}/30)...`);
         guestReconnectTimer = setTimeout(() => {
           if (!intentionalLeave && !isHost) {
             joinOnlineRoom(code, true);
