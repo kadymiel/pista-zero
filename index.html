@@ -4,7 +4,240 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Pista Zero — Tabuleiro Pixel Art Online</title>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"></script>
+  <script>
+    // ============================================================
+    // REDE ONLINE via Supabase Realtime
+    // Substitui o servidor público do PeerJS (0.peerjs.com), que bloqueia
+    // conexões por excesso de uso (HTTP 429). Esta classe imita a parte da
+    // API do PeerJS que o jogo usa (Peer, connect, on('open'|'connection'|
+    // 'error'|'data'|'close'), send, close, destroy), então a lógica do jogo
+    // não muda.
+    //
+    // Canais:
+    //   pz-room-CODIGO        presença (quem está na sala) + pedido de entrada
+    //   pz-link-CODIGO-ID     conversa privada entre o host e um convidado
+    // ============================================================
+    const SUPABASE_URL = 'https://mxfveyxjkefjxwlvplhn.supabase.co';
+    const SUPABASE_ANON_KEY = 'sb_publishable_vGgLGP8LI6N0udRRE4PWJQ_1UgdRImk'; // chave pública (publishable): feita para ficar no navegador
+
+    (function () {
+      if (!window.supabase || !window.supabase.createClient) return; // sem rede: o jogo mostra erro
+      if (!/^https:\/\//.test(SUPABASE_URL)) return;
+
+      const HOST_PREFIX = 'pistazero-';
+      const roomTopic = (code) => 'pz-room-' + code;
+      const linkTopic = (code, guestId) => 'pz-link-' + code + '-' + guestId;
+      const newClient = () => window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'pz-rt-' + Math.random().toString(36).slice(2) },
+        realtime: { params: { eventsPerSecond: 40 } }
+      });
+
+      class Emitter {
+        constructor() { this._h = {}; }
+        on(ev, cb) { (this._h[ev] = this._h[ev] || []).push(cb); return this; }
+        _emit(ev, ...args) { (this._h[ev] || []).slice().forEach(cb => { try { cb(...args); } catch (e) { console.error(e); } }); }
+      }
+
+      // Uma conexão (host ⇄ um convidado) sobre o canal pz-link-*
+      class RtConn extends Emitter {
+        constructor(remoteId, channel, outEvent) {
+          super();
+          this.peer = remoteId;
+          this.open = false;
+          this._ch = channel;
+          this._out = outEvent;
+          this._closed = false;
+        }
+        send(data) {
+          if (!this.open || this._closed) return;
+          this._ch.send({ type: 'broadcast', event: this._out, payload: { k: 'data', d: data } });
+        }
+        _markOpen() {
+          if (this.open || this._closed) return;
+          this.open = true;
+          this._emit('open');
+        }
+        _remoteClosed() {
+          if (this._closed) return;
+          this._closed = true;
+          this.open = false;
+          this._emit('close');
+        }
+        close() {
+          if (this._closed) return;
+          try { this._ch.send({ type: 'broadcast', event: this._out, payload: { k: 'bye' } }); } catch (e) {}
+          this._remoteClosed();
+        }
+      }
+
+      class RtPeer extends Emitter {
+        constructor(id) {
+          super();
+          this.isHostPeer = typeof id === 'string' && id.indexOf(HOST_PREFIX) === 0;
+          this.id = id || ('g-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
+          this.open = false;
+          this.destroyed = false;
+          this._client = newClient();
+          this._conns = {}; // host: guestId → RtConn
+          this._timers = [];
+          if (this.isHostPeer) this._startHost();
+          else setTimeout(() => { if (!this.destroyed) { this.open = true; this._emit('open', this.id); } }, 0);
+        }
+
+        _fail(type, message) {
+          if (this.destroyed) return;
+          const err = new Error(message || type);
+          err.type = type;
+          this._emit('error', err);
+        }
+
+        // ---------- HOST ----------
+        _startHost() {
+          const code = this.id.slice(HOST_PREFIX.length);
+          this._code = code;
+          const room = this._client.channel(roomTopic(code), {
+            config: { broadcast: { self: false }, presence: { key: this.id } }
+          });
+          this._room = room;
+          room.on('broadcast', { event: 'hello' }, ({ payload }) => {
+            if (payload && payload.from) this._hostAcceptGuest(String(payload.from));
+          });
+          room.on('presence', { event: 'leave' }, ({ key }) => {
+            const conn = this._conns[key];
+            if (conn) this._dropGuest(key);
+          });
+          room.subscribe(async (status) => {
+            if (this.destroyed) return;
+            if (status === 'SUBSCRIBED') {
+              try { await room.track({ role: 'host' }); } catch (e) {}
+              if (!this.open) { this.open = true; this._emit('open', this.id); }
+            } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+              if (!this.open) this._fail('network', 'Falha ao abrir a sala no servidor (' + status + ')');
+              else this._emit('disconnected');
+            }
+          });
+        }
+
+        _hostAcceptGuest(guestId) {
+          if (this.destroyed) return;
+          const existing = this._conns[guestId];
+          if (existing) {
+            // "hello" repetido: o convidado ainda não recebeu o welcome
+            if (existing.open) existing._ch.send({ type: 'broadcast', event: 'h2c', payload: { k: 'welcome' } });
+            return;
+          }
+          const ch = this._client.channel(linkTopic(this._code, guestId), { config: { broadcast: { self: false } } });
+          const conn = new RtConn(guestId, ch, 'h2c');
+          this._conns[guestId] = conn;
+          ch.on('broadcast', { event: 'c2h' }, ({ payload }) => {
+            if (!payload) return;
+            if (payload.k === 'data') conn._emit('data', payload.d);
+            else if (payload.k === 'bye') this._dropGuest(guestId);
+          });
+          this._emit('connection', conn);
+          ch.subscribe((status) => {
+            if (status === 'SUBSCRIBED') {
+              conn._markOpen();
+              ch.send({ type: 'broadcast', event: 'h2c', payload: { k: 'welcome' } });
+            }
+          });
+        }
+
+        _dropGuest(guestId) {
+          const conn = this._conns[guestId];
+          if (!conn) return;
+          delete this._conns[guestId];
+          conn._remoteClosed();
+          try { this._client.removeChannel(conn._ch); } catch (e) {}
+        }
+
+        // ---------- CONVIDADO ----------
+        connect(hostId) {
+          const code = String(hostId).slice(HOST_PREFIX.length);
+          const link = this._client.channel(linkTopic(code, this.id), { config: { broadcast: { self: false } } });
+          const conn = new RtConn(hostId, link, 'c2h');
+          this._guestConn = conn;
+          let welcomed = false;
+
+          link.on('broadcast', { event: 'h2c' }, ({ payload }) => {
+            if (!payload) return;
+            if (payload.k === 'welcome') {
+              welcomed = true;
+              conn._markOpen();
+            } else if (payload.k === 'data') {
+              conn._emit('data', payload.d);
+            } else if (payload.k === 'bye') {
+              conn._remoteClosed();
+            }
+          });
+
+          const room = this._client.channel(roomTopic(code), {
+            config: { broadcast: { self: false }, presence: { key: this.id } }
+          });
+          this._room = room;
+          room.on('presence', { event: 'leave' }, ({ key }) => {
+            if (key === hostId && welcomed) conn._remoteClosed();
+          });
+
+          link.subscribe((linkStatus) => {
+            if (this.destroyed) return;
+            if (linkStatus === 'CHANNEL_ERROR' || linkStatus === 'TIMED_OUT') {
+              if (!welcomed) this._fail('network', 'Falha de conexão com o servidor');
+              return;
+            }
+            if (linkStatus !== 'SUBSCRIBED') return;
+            room.subscribe(async (status) => {
+              if (this.destroyed) return;
+              if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                if (!welcomed) this._fail('network', 'Falha de conexão com o servidor');
+                return;
+              }
+              if (status !== 'SUBSCRIBED') return;
+              try { await room.track({ role: 'guest' }); } catch (e) {}
+              // Pede para entrar; repete até o host responder (ou desistir em ~8s)
+              let tries = 0;
+              const sendHello = () => {
+                if (this.destroyed || welcomed) return;
+                if (tries++ >= 7) {
+                  this._fail('peer-unavailable', 'Sala não encontrada');
+                  return;
+                }
+                room.send({ type: 'broadcast', event: 'hello', payload: { from: this.id } });
+                this._timers.push(setTimeout(sendHello, 1200));
+              };
+              sendHello();
+            });
+          });
+          return conn;
+        }
+
+        reconnect() { /* o cliente Supabase já reconecta sozinho */ }
+
+        destroy() {
+          if (this.destroyed) return;
+          this.destroyed = true;
+          this.open = false;
+          this._timers.forEach(clearTimeout);
+          Object.keys(this._conns).forEach(id => {
+            const c = this._conns[id];
+            try { c._ch.send({ type: 'broadcast', event: 'h2c', payload: { k: 'bye' } }); } catch (e) {}
+          });
+          if (this._guestConn) {
+            try { this._guestConn._ch.send({ type: 'broadcast', event: 'c2h', payload: { k: 'bye' } }); } catch (e) {}
+          }
+          const client = this._client;
+          // Pequena espera para o "bye" sair antes de fechar o socket
+          setTimeout(() => {
+            try { client.removeAllChannels(); } catch (e) {}
+            try { client.realtime.disconnect(); } catch (e) {}
+          }, 150);
+        }
+      }
+
+      window.Peer = RtPeer;
+    })();
+  </script>
   <style>
     :root {
       --bg: #090c18;
@@ -470,6 +703,26 @@
       font-size: 12px;
       font-weight: 700;
       animation: popIn 0.25s ease;
+    }
+
+    .room-player-chip .btn-remove-bot {
+      margin-left: auto;
+      flex: 0 0 auto;
+      background: #3a1420;
+      color: #ff8fa3;
+      border: 2px solid #7a2a3d;
+      border-radius: 8px;
+      width: 28px;
+      height: 28px;
+      font: inherit;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .room-player-chip .btn-remove-bot:hover {
+      background: #5a1d2e;
+      color: #fff;
     }
 
     .room-player-chip img {
@@ -4514,25 +4767,28 @@
         roomCode = randomCode();
 
         if (typeof Peer === 'undefined') {
-          initHostRoomState(roomCode, 'local-' + Date.now(), false, true);
-          showToast('Rede online indisponível — sala aberta em Modo Local com Bots!');
+          roomCode = '';
+          setConnStatus('Rede online indisponível. Verifique sua internet e tente de novo (ou use "Jogar Agora (Com Bots)").', 'error');
           return;
         }
 
         setConnStatus('Criando sala online ' + roomCode + '...');
         let settled = false;
 
-        const fallbackToLocal = (reason) => {
+        // Antes: se o servidor demorasse, abria uma sala LOCAL com bots mostrando um código
+        // que não existia online (amigos recebiam erro). Agora avisa claramente e não cria sala falsa.
+        const failOnline = (reason) => {
           if (settled) return;
           settled = true;
           if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
-          initHostRoomState(roomCode, 'local-' + Date.now(), false, true);
-          setConnStatus(`Servidor online instável (${reason}) — sala aberta em Modo Local com Bots para você jogar!`, 'ok');
+          roomCode = '';
+          setConnStatus(`Não consegui abrir a sala online (${reason}). Tente "Criar Nova Sala Online" de novo.`, 'error');
+          showToast('❌ Não foi possível criar a sala online.');
         };
 
         const openTimeout = setTimeout(() => {
-          fallbackToLocal('tempo esgotado');
-        }, 4500);
+          failOnline('tempo esgotado');
+        }, 12000);
 
         try {
           peer = new Peer('pistazero-' + roomCode, {
@@ -4547,7 +4803,7 @@
           });
         } catch (e) {
           clearTimeout(openTimeout);
-          fallbackToLocal(e.message || 'erro');
+          failOnline(e.message || 'erro');
           return;
         }
 
@@ -4579,7 +4835,7 @@
             return;
           }
           if (!settled) {
-            fallbackToLocal((err && err.type) ? err.type : 'conexão');
+            failOnline((err && err.type) ? err.type : 'conexão');
           }
         });
       }
@@ -4731,8 +4987,14 @@
         if (guestReconnectTimer) { clearTimeout(guestReconnectTimer); guestReconnectTimer = null; }
 
         // Fecha conexão anterior sem apagar roomCode nem viewState durante reconexão
-        if (hostConn) { try { hostConn.close(); } catch (e) {} hostConn = null; }
-        if (peer) { try { peer.destroy(); } catch (e) {} peer = null; }
+        // Solta as referências ANTES de fechar: assim os eventos da conexão antiga já não são
+        // "atuais" e o close dela não agenda outra reconexão (isso criava um ciclo sem fim).
+        const oldConn = hostConn;
+        const oldPeer = peer;
+        hostConn = null;
+        peer = null;
+        if (oldConn) { try { oldConn.close(); } catch (e) {} }
+        if (oldPeer) { try { oldPeer.destroy(); } catch (e) {} }
         isHost = false;
 
         myName = getPlayerNameInput();
@@ -4760,19 +5022,27 @@
           return;
         }
 
+        // Cada tentativa só reage aos próprios eventos: ao reconectar, a conexão antiga é fechada
+        // e o "close" dela não pode agendar outra reconexão (isso matava a tentativa em andamento).
+        const thisPeer = peer;
+        const isCurrent = () => peer === thisPeer;
+
         let gotState = false;
         const connTimeout = setTimeout(() => {
-          if (!gotState && !intentionalLeave) {
+          if (isCurrent() && !gotState && !intentionalLeave) {
             scheduleGuestReconnect(roomCode);
           }
-        }, 5500);
+        }, 10000);
 
         peer.on('open', (id) => {
+          if (!isCurrent()) return;
           myId = id;
-          hostConn = peer.connect('pistazero-' + roomCode, { reliable: true });
+          const thisConn = peer.connect('pistazero-' + roomCode, { reliable: true });
+          hostConn = thisConn;
 
-          hostConn.on('open', () => {
-            hostConn.send({
+          thisConn.on('open', () => {
+            if (!isCurrent()) return;
+            thisConn.send({
               type: 'join',
               name: myName,
               avatarIdx: myAvatarIdx,
@@ -4782,7 +5052,8 @@
             setConnStatus('Conectado na sala ' + roomCode + '!', 'ok');
           });
 
-          hostConn.on('data', (msg) => {
+          thisConn.on('data', (msg) => {
+            if (!isCurrent()) return;
             if (msg.type === 'state') {
               gotState = true;
               clearTimeout(connTimeout);
@@ -4802,7 +5073,8 @@
             }
           });
 
-          hostConn.on('close', () => {
+          thisConn.on('close', () => {
+            if (!isCurrent()) return;
             clearTimeout(connTimeout);
             if (!intentionalLeave && roomCode) {
               // Não chuta pro lobby! Tenta reconectar automaticamente caso o host tenha dado F5
@@ -4812,6 +5084,7 @@
         });
 
         peer.on('error', (err) => {
+          if (!isCurrent()) return;
           clearTimeout(connTimeout);
           if (isAutoReconnect && !intentionalLeave) {
             scheduleGuestReconnect(roomCode);
@@ -4840,7 +5113,7 @@
           const existing = hostState.players.find(p =>
             !p.isBot && (
               (incomingToken && p.token && p.token === incomingToken) ||
-              (!p.connected && normalizeAnswer(p.name) === normalizeAnswer(cleanName))
+              (!p.connected && normalizeStr(p.name) === normalizeStr(cleanName))
             )
           );
 
@@ -5230,6 +5503,14 @@
             connected: true
           });
           pushChat('sys', `🤖 Bot adicionado para testes!`);
+          broadcastState();
+          return;
+        }
+
+        if (action.type === 'remove_bot' && senderId === myId && hostState.screen === 'lobby') {
+          const idx = hostState.players.findIndex(p => p.isBot && p.id === action.botId);
+          if (idx <= 0) return;
+          hostState.players.splice(idx, 1);
           broadcastState();
           return;
         }
@@ -6241,6 +6522,9 @@
                 </div>
                 <div style="font-size:10px; color:var(--muted);">${p.isBot ? 'Bot de Teste' : av.name}</div>
               </div>
+              ${isHost && p.isBot && st.screen === 'lobby'
+                ? `<button type="button" class="btn-remove-bot" data-remove-bot="${escapeHtml(p.id)}" title="Remover bot" aria-label="Remover ${escapeHtml(p.name)}">✕</button>`
+                : ''}
             </div>
           `;
         }).join('');
@@ -8054,6 +8338,12 @@
 
       document.getElementById('btnStartGame').addEventListener('click', () => sendAction({ type: 'start_game' }));
       document.getElementById('btnAddTestBot').addEventListener('click', () => sendAction({ type: 'add_bot' }));
+      document.getElementById('roomPlayersList').addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-remove-bot]');
+        if (!btn) return;
+        Sound.click();
+        sendAction({ type: 'remove_bot', botId: btn.getAttribute('data-remove-bot') });
+      });
 
       document.getElementById('lobbyChatForm').addEventListener('submit', (e) => {
         e.preventDefault();
