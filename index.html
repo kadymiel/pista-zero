@@ -7150,7 +7150,7 @@
         for (const p of phraseSet) {
           const words = p.split(/[\s\-:,]+/).map(w => w.trim()).filter(w => w.length >= 4);
           for (const w of words) {
-            const nw = normalizeAnswer(w);
+            const nw = normalizeStr(w);
             if (nw.length >= 4 && !stopWords.has(nw)) tokenSet.add(w);
           }
         }
@@ -7225,8 +7225,8 @@
           if (s.length < 28) return null;
 
           // Final anti-leak verification
-          const normS = normalizeAnswer(s);
-          const normMain = normalizeAnswer(baseTitle || mainTerm);
+          const normS = normalizeStr(s);
+          const normMain = normalizeStr(baseTitle || mainTerm);
           if (normMain.length >= 4 && normS.includes(normMain)) return null;
           return s;
         };
@@ -7253,7 +7253,7 @@
             for (const rawS of splitSentences(p)) {
               const cleaned = cleanAndRedact(rawS);
               if (!cleaned) continue;
-              const key = normalizeAnswer(cleaned).slice(0, 50);
+              const key = normalizeStr(cleaned).slice(0, 50);
               if (seenNorm.has(key)) continue;
               seenNorm.add(key);
               targetArr.push(cleaned);
